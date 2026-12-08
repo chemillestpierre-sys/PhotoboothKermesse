@@ -110,6 +110,15 @@
     align-items: center;
   }
 
+  .home-content.home-content--no-right-logo {
+    grid-template-columns: minmax(0, 720px);
+    justify-content: center;
+  }
+
+  .home-content.home-content--no-right-logo .home-right-col {
+    padding: 2dvh 4vw;
+  }
+
   .home-theme-logo-slot {
     height: 100%;
     width: 100%;
@@ -224,6 +233,11 @@
     min-width: 0;
     justify-items: center;
     align-items: center;
+  }
+
+  .home-content.home-content--no-right-logo {
+    grid-template-rows: 1fr auto 7%;
+    align-content: center;
   }
 
   .home-theme-logo-slot {

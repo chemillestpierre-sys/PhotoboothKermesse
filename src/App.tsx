@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AdminScreen} from './components/AdminScreen';
 import {CameraScreen} from './components/CameraScreen';
 import {HomeScreen} from './components/HomeScreen';
@@ -6,10 +6,23 @@ import {PinModal} from './components/PinModal';
 import {PreviewScreen} from './components/PreviewScreen';
 import {PrintSheet} from './components/PrintSheet';
 import {composeMiniatures4Blob} from './lib/canvas';
-import {incrementPhotoPrintCount, savePhoto} from './lib/db';
+import {
+  copyEventLogos,
+  deleteAllDataForEvent,
+  incrementPhotoPrintCount,
+  savePhoto,
+} from './lib/db';
+import {
+  createDefaultEventProfile,
+  loadEventState,
+  saveActiveEventId,
+  saveEvents,
+} from './lib/events';
+import {useEventLogoUrls} from './lib/logos';
 import {loadSettings, saveSettings} from './lib/settings';
 import {
   AppScreen,
+  EventProfile,
   PendingPhoto,
   PhotoRecord,
   PhotoboothSettings,
@@ -28,10 +41,25 @@ export default function App() {
   const [settings, setSettings] = useState<PhotoboothSettings>(() =>
     loadSettings(),
   );
+  const [eventState, setEventState] = useState<{
+    events: EventProfile[];
+    activeEventId: string;
+  }>(() => loadEventState());
+  const [logoVersion, setLogoVersion] = useState(0);
+
   const [pendingPhoto, setPendingPhoto] = useState<PendingPhoto | null>(null);
   const [showPinModal, setShowPinModal] = useState(false);
   const [printImageUrl, setPrintImageUrl] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+
+  const activeEvent = useMemo(
+    () =>
+      eventState.events.find((e) => e.id === eventState.activeEventId) ??
+      eventState.events[0],
+    [eventState.events, eventState.activeEventId],
+  );
+
+  const logoUrls = useEventLogoUrls(activeEvent, logoVersion);
 
   const pendingPhotoRef = useRef<PendingPhoto | null>(null);
   pendingPhotoRef.current = pendingPhoto;
@@ -48,6 +76,93 @@ export default function App() {
   const handleUpdateSettings = useCallback((next: PhotoboothSettings) => {
     setSettings(next);
     saveSettings(next);
+  }, []);
+
+  const handleSelectEvent = useCallback((eventId: string) => {
+    setEventState((prev) => {
+      if (!prev.events.some((e) => e.id === eventId)) return prev;
+      saveActiveEventId(eventId);
+      return {...prev, activeEventId: eventId};
+    });
+  }, []);
+
+  const handleUpdateEvent = useCallback((updated: EventProfile) => {
+    const stamped = {...updated, updatedAt: Date.now()};
+    setEventState((prev) => {
+      const nextEvents = prev.events.map((e) =>
+        e.id === stamped.id ? stamped : e,
+      );
+      saveEvents(nextEvents);
+      return {...prev, events: nextEvents};
+    });
+  }, []);
+
+  const handleCreateEvent = useCallback((name: string) => {
+    const created = createDefaultEventProfile({
+      name: name.trim() || 'Nouvel événement',
+    });
+    setEventState((prev) => {
+      const nextEvents = [...prev.events, created];
+      saveEvents(nextEvents);
+      saveActiveEventId(created.id);
+      return {events: nextEvents, activeEventId: created.id};
+    });
+    return created;
+  }, []);
+
+  const handleDuplicateEvent = useCallback(async (source: EventProfile) => {
+    const copy = createDefaultEventProfile({
+      name: `${source.name} (copie)`,
+      homeTitle: source.homeTitle,
+      homeSubtitle: source.homeSubtitle,
+      bannerText: source.bannerText,
+      bannerDate: source.bannerDate,
+      showBannerLogos: source.showBannerLogos,
+      leftLogoMode: source.leftLogoMode,
+      rightLogoMode: source.rightLogoMode,
+    });
+    await copyEventLogos(source.id, copy.id);
+    setEventState((prev) => {
+      const nextEvents = [...prev.events, copy];
+      saveEvents(nextEvents);
+      saveActiveEventId(copy.id);
+      return {events: nextEvents, activeEventId: copy.id};
+    });
+    setLogoVersion((v) => v + 1);
+    return copy;
+  }, []);
+
+  const handleDeleteEvent = useCallback(async (eventId: string) => {
+    let deleted = false;
+    setEventState((prev) => {
+      if (prev.events.length <= 1) return prev;
+      const remaining = prev.events.filter((e) => e.id !== eventId);
+      if (remaining.length === prev.events.length) return prev;
+      deleted = true;
+      const nextActiveId =
+        prev.activeEventId === eventId ? remaining[0].id : prev.activeEventId;
+      saveEvents(remaining);
+      saveActiveEventId(nextActiveId);
+      return {events: remaining, activeEventId: nextActiveId};
+    });
+    if (deleted) {
+      await deleteAllDataForEvent(eventId);
+      setLogoVersion((v) => v + 1);
+    }
+  }, []);
+
+  const handleImportEvent = useCallback((imported: EventProfile) => {
+    setEventState((prev) => {
+      const nextEvents = [...prev.events, imported];
+      saveEvents(nextEvents);
+      saveActiveEventId(imported.id);
+      return {events: nextEvents, activeEventId: imported.id};
+    });
+    setLogoVersion((v) => v + 1);
+  }, []);
+
+  const handleLogosChanged = useCallback(() => {
+    setLogoVersion((v) => v + 1);
   }, []);
 
   const handleCaptured = useCallback((blob: Blob) => {
@@ -69,6 +184,7 @@ export default function App() {
     if (current) {
       await savePhoto({
         id: current.id,
+        eventId: activeEvent.id,
         createdAt: current.createdAt,
         blob: current.blob,
         printCount: current.printCount,
@@ -78,7 +194,7 @@ export default function App() {
       revokePendingPhoto();
     }
     setScreen('home');
-  }, [revokePendingPhoto]);
+  }, [activeEvent.id, revokePendingPhoto]);
 
   const handleRetryPreview = useCallback(() => {
     revokePendingPhoto();
@@ -208,6 +324,8 @@ export default function App() {
     <>
       {screen === 'home' && (
         <HomeScreen
+          event={activeEvent}
+          logoUrls={logoUrls}
           onStart={() => setScreen('camera')}
           onAdminTrigger={() => setShowPinModal(true)}
         />
@@ -216,6 +334,8 @@ export default function App() {
       {screen === 'camera' && (
         <CameraScreen
           settings={settings}
+          event={activeEvent}
+          logoUrls={logoUrls}
           onBack={() => setScreen('home')}
           onCaptured={handleCaptured}
           onBusyChange={setIsBusy}
@@ -225,6 +345,7 @@ export default function App() {
       {screen === 'preview' && pendingPhoto && (
         <PreviewScreen
           photo={pendingPhoto}
+          eventName={activeEvent.name}
           defaultFormat={settings.defaultPhotoFormat}
           onRetry={handleRetryPreview}
           onPrint={handlePrintFromPreview}
@@ -237,7 +358,17 @@ export default function App() {
       {screen === 'admin' && (
         <AdminScreen
           settings={settings}
+          events={eventState.events}
+          activeEvent={activeEvent}
+          logoUrls={logoUrls}
           onUpdateSettings={handleUpdateSettings}
+          onSelectEvent={handleSelectEvent}
+          onUpdateEvent={handleUpdateEvent}
+          onCreateEvent={handleCreateEvent}
+          onDuplicateEvent={handleDuplicateEvent}
+          onDeleteEvent={handleDeleteEvent}
+          onImportEvent={handleImportEvent}
+          onLogosChanged={handleLogosChanged}
           onPrintPhoto={handlePrintFromAdmin}
           onClose={() => setScreen('home')}
           onBusyChange={setIsBusy}

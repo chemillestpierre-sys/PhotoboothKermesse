@@ -1,9 +1,12 @@
 import {Camera, Lock} from 'lucide-react';
 import React, {useEffect, useRef, useState} from 'react';
-import themeLogoUrl from '../assets/images/logo_graines_artistes_1795511260781.jpg';
+import {ResolvedEventLogos} from '../lib/logos';
+import {EventProfile} from '../types';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface HomeScreenProps {
+  event: EventProfile;
+  logoUrls: ResolvedEventLogos;
   onStart: () => void;
   onAdminTrigger: () => void;
 }
@@ -11,6 +14,8 @@ interface HomeScreenProps {
 const HOLD_DURATION_MS = 3000;
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
+  event,
+  logoUrls,
   onStart,
   onAdminTrigger,
 }) => {
@@ -65,6 +70,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const radius = 20;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - holdProgress);
+
+  const hasRightLogo = Boolean(logoUrls.rightUrl);
+  const hasLeftLogo = Boolean(logoUrls.leftUrl);
 
   return (
     <main className="home-screen select-none">
@@ -141,38 +149,49 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </div>
 
       {/* Main layout: 2 columns in landscape (55% / 45%), vertical rows in portrait */}
-      <div className="home-content">
-        {/* Left column (landscape) / 45% row (portrait): Graines d'Artistes theme logo */}
-        <div className="home-theme-logo-slot">
-          <div className="home-theme-logo-box">
-            <img
-              src={themeLogoUrl}
-              alt="Logo du thème Graines d’Artistes 2026.2027"
-              referrerPolicy="no-referrer"
-              className="home-img rounded-2xl sm:rounded-3xl"
-            />
-          </div>
-        </div>
-
-        {/* Right column (landscape) / split into 25% + 20% + 5% tracks (portrait) */}
-        <div className="home-right-col">
-          <div className="home-brand-block">
-            <div className="home-school-logo-box">
+      <div
+        className={`home-content ${
+          !hasRightLogo ? 'home-content--no-right-logo' : ''
+        }`}>
+        {/* Left column (landscape) / top row (portrait): Right/theme logo */}
+        {hasRightLogo && logoUrls.rightUrl && (
+          <div className="home-theme-logo-slot">
+            <div className="home-theme-logo-box">
               <img
-                src="/logo-ecole.svg"
-                alt="Logo École Saint-Pierre"
+                src={logoUrls.rightUrl}
+                alt={`Logo ${event.name}`}
                 referrerPolicy="no-referrer"
-                className="home-img"
+                className="home-img rounded-2xl sm:rounded-3xl"
               />
             </div>
+          </div>
+        )}
 
-            <h1 className="home-title font-display font-extrabold tracking-tight text-slate-900 text-balance">
-              Photobooth de la kermesse
-            </h1>
+        {/* Right column (landscape) / brand + CTA + credit rows (portrait) */}
+        <div className="home-right-col">
+          <div className="home-brand-block">
+            {hasLeftLogo && logoUrls.leftUrl && (
+              <div className="home-school-logo-box">
+                <img
+                  src={logoUrls.leftUrl}
+                  alt="Logo principal"
+                  referrerPolicy="no-referrer"
+                  className="home-img"
+                />
+              </div>
+            )}
 
-            <p className="home-subtitle font-medium text-slate-600">
-              École Saint-Pierre · Chemillé-en-Anjou
-            </p>
+            {event.homeTitle.trim() && (
+              <h1 className="home-title font-display font-extrabold tracking-tight text-slate-900 text-balance">
+                {event.homeTitle}
+              </h1>
+            )}
+
+            {event.homeSubtitle.trim() && (
+              <p className="home-subtitle font-medium text-slate-600">
+                {event.homeSubtitle}
+              </p>
+            )}
           </div>
 
           <div className="home-cta-slot">

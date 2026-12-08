@@ -8,10 +8,25 @@ export type PrintFormat = 'single' | 'miniatures4';
 
 export type CaptureMode = 'classic' | 'selfie';
 
-export interface PhotoboothSettings {
+export type LogoSide = 'left' | 'right';
+
+export type LogoSlotMode = 'default' | 'custom' | 'none';
+
+export interface EventProfile {
+  id: string;
+  name: string;
+  homeTitle: string;
+  homeSubtitle: string;
   bannerText: string;
   bannerDate: string;
   showBannerLogos: boolean;
+  leftLogoMode: LogoSlotMode;
+  rightLogoMode: LogoSlotMode;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PhotoboothSettings {
   countdownSeconds: number;
   previewTimeoutSeconds: number;
   otherTimeoutSeconds: number;
@@ -26,6 +41,7 @@ export interface PhotoboothSettings {
 
 export interface PhotoRecord {
   id: string;
+  eventId: string;
   createdAt: number;
   blob: Blob;
   printCount: number;
@@ -41,4 +57,24 @@ export interface PendingPhoto {
   printCount: number;
   miniaturesPrintCount: number;
   shareCount: number;
+}
+
+export interface EventConfigExportFile {
+  version: 1;
+  type: 'photobooth-event-config';
+  exportedAt: number;
+  event: {
+    name: string;
+    homeTitle: string;
+    homeSubtitle: string;
+    bannerText: string;
+    bannerDate: string;
+    showBannerLogos: boolean;
+    leftLogoMode: LogoSlotMode;
+    rightLogoMode: LogoSlotMode;
+  };
+  logos: {
+    left?: string | null;
+    right?: string | null;
+  };
 }

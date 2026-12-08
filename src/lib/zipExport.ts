@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import {PhotoRecord} from '../types';
+import {sanitizeFilenamePart} from './events';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -16,7 +17,10 @@ export function formatPhotoFilename(createdAt: number): string {
   return `${year}-${month}-${day}_${hours}h${minutes}m${seconds}`;
 }
 
-export async function exportPhotosAsZip(photos: PhotoRecord[]): Promise<void> {
+export async function exportPhotosAsZip(
+  photos: PhotoRecord[],
+  eventName: string,
+): Promise<void> {
   const zip = new JSZip();
   const usedNames = new Map<string, number>();
 
@@ -34,7 +38,8 @@ export async function exportPhotosAsZip(photos: PhotoRecord[]): Promise<void> {
   });
 
   const now = new Date();
-  const zipName = `photobooth-kermesse_${now.getFullYear()}-${pad2(
+  const prefix = sanitizeFilenamePart(eventName);
+  const zipName = `${prefix}_${now.getFullYear()}-${pad2(
     now.getMonth() + 1,
   )}-${pad2(now.getDate())}.zip`;
 

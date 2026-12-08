@@ -1,9 +1,13 @@
 import {
   Archive,
   ArrowLeft,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
+  Copy,
+  Download,
+  ImagePlus,
   Images,
   LayoutGrid,
   Minus,
@@ -16,20 +20,29 @@ import {
   Smartphone,
   Square,
   Trash2,
+  Upload,
   WifiOff,
   X,
 } from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {useOfflineReady, usePWAInstall} from '../hooks/usePWAInstall';
+import {renderExamplePreviewCanvas} from '../lib/canvas';
 import {
-  clearAllPhotos,
+  clearPhotosForEvent,
+  deleteEventLogo,
   deletePhoto,
-  getAllPhotos,
+  getPhotoCountByEvent,
+  getPhotosByEvent,
+  saveEventLogo,
 } from '../lib/db';
+import {exportEventConfig, importEventConfigFile} from '../lib/events';
+import {ResolvedEventLogos, resizeLogoImage} from '../lib/logos';
 import {formatFrenchDate, getDefaultSettings} from '../lib/settings';
 import {exportPhotosAsZip} from '../lib/zipExport';
 import {
   CaptureMode,
+  EventProfile,
+  LogoSide,
   PhotoRecord,
   PhotoboothSettings,
   PrintFormat,
@@ -38,7 +51,17 @@ import {PWAInstallButton} from './PWAInstallButton';
 
 interface AdminScreenProps {
   settings: PhotoboothSettings;
+  events: EventProfile[];
+  activeEvent: EventProfile;
+  logoUrls: ResolvedEventLogos;
   onUpdateSettings: (next: PhotoboothSettings) => void;
+  onSelectEvent: (eventId: string) => void;
+  onUpdateEvent: (updated: EventProfile) => void;
+  onCreateEvent: (name: string) => EventProfile;
+  onDuplicateEvent: (source: EventProfile) => Promise<EventProfile>;
+  onDeleteEvent: (eventId: string) => Promise<void>;
+  onImportEvent: (imported: EventProfile) => void;
+  onLogosChanged: () => void;
   onPrintPhoto: (photo: PhotoRecord, format: PrintFormat) => Promise<void>;
   onClose: () => void;
   onBusyChange?: (busy: boolean) => void;
@@ -50,12 +73,24 @@ interface PhotoWithUrl extends PhotoRecord {
 
 export const AdminScreen: React.FC<AdminScreenProps> = ({
   settings,
+  events,
+  activeEvent,
+  logoUrls,
   onUpdateSettings,
+  onSelectEvent,
+  onUpdateEvent,
+  onCreateEvent,
+  onDuplicateEvent,
+  onDeleteEvent,
+  onImportEvent,
+  onLogosChanged,
   onPrintPhoto,
   onClose,
   onBusyChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<'gallery' | 'settings'>('gallery');
+  const [activeTab, setActiveTab] = useState<'gallery' | 'event' | 'settings'>(
+    'gallery',
+  );
   const [photos, setPhotos] = useState<PhotoWithUrl[]>([]);
   const [loadingPhotos, setLoadingPhotos] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
@@ -67,7 +102,18 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   const [clearStep, setClearStep] = useState<0 | 1 | 2>(0);
   const [lightboxPhoto, setLightboxPhoto] = useState<PhotoWithUrl | null>(null);
 
-  // Settings draft
+  // Event modals & state
+  const [eventDraft, setEventDraft] = useState<EventProfile>(activeEvent);
+  const [eventSavedNotice, setEventSavedNotice] = useState<string | null>(null);
+  const [eventError, setEventError] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newEventName, setNewEventName] = useState('');
+  const [deleteEventTarget, setDeleteEventTarget] =
+    useState<EventProfile | null>(null);
+  const [deleteEventPhotoCount, setDeleteEventPhotoCount] = useState(0);
+  const [isEventBusy, setIsEventBusy] = useState(false);
+
+  // General settings draft
   const [draft, setDraft] = useState<PhotoboothSettings>(settings);
   const [pinError, setPinError] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
@@ -84,11 +130,15 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   const {isInstalled: isInstalledAppMode} = usePWAInstall();
 
   const activeUrlsRef = useRef<string[]>([]);
+  const leftLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const rightLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const importConfigInputRef = useRef<HTMLInputElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const loadGallery = async () => {
+  const loadGallery = useCallback(async (eventId: string) => {
     setLoadingPhotos(true);
     try {
-      const records = await getAllPhotos();
+      const records = await getPhotosByEvent(eventId);
       activeUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       const withUrls = records.map((r) => ({
         ...r,
@@ -99,10 +149,13 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     } finally {
       setLoadingPhotos(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    void loadGallery();
+    void loadGallery(activeEvent.id);
+  }, [activeEvent.id, loadGallery]);
+
+  useEffect(() => {
     return () => {
       activeUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       activeUrlsRef.current = [];
@@ -113,53 +166,92 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     setDraft(settings);
   }, [settings]);
 
-  const refreshCameras = useCallback(async (requestPermission = false) => {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.enumerateDevices
-    ) {
-      setCameraListError(
-        'La détection des caméras n’est pas prise en charge par ce navigateur.',
-      );
-      return;
-    }
+  useEffect(() => {
+    setEventDraft(activeEvent);
+  }, [activeEvent]);
 
-    setLoadingCameras(true);
-    setCameraListError('');
-    try {
-      let devices = await navigator.mediaDevices.enumerateDevices();
-      let videoInputs = devices.filter((d) => d.kind === 'videoinput');
+  // Live example preview canvas render
+  useEffect(() => {
+    if (activeTab !== 'event') return;
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return;
+    let cancelled = false;
 
-      const hasLabels = videoInputs.some((d) => Boolean(d.label));
-      if (requestPermission && !hasLabels && navigator.mediaDevices.getUserMedia) {
-        try {
-          const tempStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: {
-                ideal:
-                  draft.captureMode === 'selfie' ? 'user' : 'environment',
-              },
-            },
-            audio: false,
-          });
-          tempStream.getTracks().forEach((t) => t.stop());
-          devices = await navigator.mediaDevices.enumerateDevices();
-          videoInputs = devices.filter((d) => d.kind === 'videoinput');
-        } catch {
-          setCameraListError(
-            'Autorisez l’accès à la caméra pour afficher le nom de chaque objectif.',
-          );
-        }
+    void renderExamplePreviewCanvas(
+      canvas,
+      settings.photoOrientation,
+      eventDraft,
+      logoUrls,
+    ).then(() => {
+      if (cancelled) return;
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTab,
+    eventDraft.bannerText,
+    eventDraft.bannerDate,
+    eventDraft.showBannerLogos,
+    logoUrls,
+    settings.photoOrientation,
+  ]);
+
+  const refreshCameras = useCallback(
+    async (requestPermission = false) => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.enumerateDevices
+      ) {
+        setCameraListError(
+          'La détection des caméras n’est pas prise en charge par ce navigateur.',
+        );
+        return;
       }
 
-      setAvailableCameras(videoInputs);
-    } catch {
-      setCameraListError('Impossible de lister les caméras disponibles.');
-    } finally {
-      setLoadingCameras(false);
-    }
-  }, [draft.captureMode]);
+      setLoadingCameras(true);
+      setCameraListError('');
+      try {
+        let devices = await navigator.mediaDevices.enumerateDevices();
+        let videoInputs = devices.filter((d) => d.kind === 'videoinput');
+
+        const hasLabels = videoInputs.some((d) => Boolean(d.label));
+        if (
+          requestPermission &&
+          !hasLabels &&
+          navigator.mediaDevices.getUserMedia
+        ) {
+          try {
+            const tempStream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: {
+                  ideal:
+                    draft.captureMode === 'selfie' ? 'user' : 'environment',
+                },
+              },
+              audio: false,
+            });
+            tempStream.getTracks().forEach((t) => t.stop());
+            devices = await navigator.mediaDevices.enumerateDevices();
+            videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          } catch {
+            setCameraListError(
+              'Autorisez l’accès à la caméra pour afficher le nom de chaque objectif.',
+            );
+          }
+        }
+
+        setAvailableCameras(videoInputs);
+      } catch {
+        setCameraListError('Impossible de lister les caméras disponibles.');
+      } finally {
+        setLoadingCameras(false);
+      }
+    },
+    [draft.captureMode],
+  );
 
   useEffect(() => {
     if (activeTab === 'settings') {
@@ -168,8 +260,8 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   }, [activeTab, refreshCameras]);
 
   useEffect(() => {
-    onBusyChange?.(isExporting);
-  }, [isExporting, onBusyChange]);
+    onBusyChange?.(isExporting || isEventBusy);
+  }, [isExporting, isEventBusy, onBusyChange]);
 
   const totalSinglePrints = useMemo(
     () => photos.reduce((acc, p) => acc + (p.printCount || 0), 0),
@@ -200,6 +292,12 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
       year: 'numeric',
     }).format(new Date(ts));
 
+  const showEventToast = (msg: string) => {
+    setEventError(null);
+    setEventSavedNotice(msg);
+    window.setTimeout(() => setEventSavedNotice(null), 2800);
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     await deletePhoto(deleteTarget.id);
@@ -209,7 +307,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
   };
 
   const handleConfirmClearAll = async () => {
-    await clearAllPhotos();
+    await clearPhotosForEvent(activeEvent.id);
     photos.forEach((p) => URL.revokeObjectURL(p.url));
     setPhotos([]);
     setClearStep(0);
@@ -219,7 +317,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
     if (photos.length === 0 || isExporting) return;
     setIsExporting(true);
     try {
-      await exportPhotosAsZip(photos);
+      await exportPhotosAsZip(photos, activeEvent.name);
     } finally {
       setIsExporting(false);
     }
@@ -245,6 +343,178 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
       setReprintTarget(null);
     } finally {
       setIsReprinting(false);
+    }
+  };
+
+  const handleSaveEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedName = eventDraft.name.trim() || activeEvent.name;
+    const nextEvent: EventProfile = {
+      ...eventDraft,
+      name: cleanedName,
+    };
+    setEventDraft(nextEvent);
+    onUpdateEvent(nextEvent);
+    showEventToast('Réglages de l’événement enregistrés');
+  };
+
+  const handleLogoUpload = async (
+    side: LogoSide,
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsEventBusy(true);
+    setEventError(null);
+    try {
+      const resizedBlob = await resizeLogoImage(file);
+      await saveEventLogo(activeEvent.id, side, resizedBlob);
+      const nextEvent: EventProfile = {
+        ...eventDraft,
+        leftLogoMode: side === 'left' ? 'custom' : eventDraft.leftLogoMode,
+        rightLogoMode: side === 'right' ? 'custom' : eventDraft.rightLogoMode,
+      };
+      setEventDraft(nextEvent);
+      onUpdateEvent(nextEvent);
+      onLogosChanged();
+      showEventToast(
+        side === 'left'
+          ? 'Logo de gauche mis à jour'
+          : 'Logo de droite mis à jour',
+      );
+    } catch (err) {
+      setEventError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’importer ce logo.',
+      );
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const handleRemoveLogo = async (side: LogoSide) => {
+    setIsEventBusy(true);
+    setEventError(null);
+    try {
+      await deleteEventLogo(activeEvent.id, side);
+      const nextEvent: EventProfile = {
+        ...eventDraft,
+        leftLogoMode: side === 'left' ? 'none' : eventDraft.leftLogoMode,
+        rightLogoMode: side === 'right' ? 'none' : eventDraft.rightLogoMode,
+      };
+      setEventDraft(nextEvent);
+      onUpdateEvent(nextEvent);
+      onLogosChanged();
+      showEventToast(
+        side === 'left' ? 'Logo de gauche retiré' : 'Logo de droite retiré',
+      );
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const handleRestoreDefaultLogo = async (side: LogoSide) => {
+    setIsEventBusy(true);
+    setEventError(null);
+    try {
+      await deleteEventLogo(activeEvent.id, side);
+      const nextEvent: EventProfile = {
+        ...eventDraft,
+        leftLogoMode: side === 'left' ? 'default' : eventDraft.leftLogoMode,
+        rightLogoMode: side === 'right' ? 'default' : eventDraft.rightLogoMode,
+      };
+      setEventDraft(nextEvent);
+      onUpdateEvent(nextEvent);
+      onLogosChanged();
+      showEventToast('Logo par défaut rétabli');
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const handleConfirmCreateEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newEventName.trim();
+    if (!trimmed) return;
+    const created = onCreateEvent(trimmed);
+    setNewEventName('');
+    setShowCreateModal(false);
+    showEventToast(`Événement « ${created.name} » créé`);
+  };
+
+  const handleDuplicateActive = async () => {
+    setIsEventBusy(true);
+    try {
+      const cleanedName = eventDraft.name.trim() || activeEvent.name;
+      const toDuplicate = {...eventDraft, name: cleanedName};
+      onUpdateEvent(toDuplicate);
+      const copy = await onDuplicateEvent(toDuplicate);
+      showEventToast(`Événement dupliqué : « ${copy.name} »`);
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const openDeleteEventModal = async (target: EventProfile) => {
+    if (events.length <= 1) return;
+    const count = await getPhotoCountByEvent(target.id);
+    setDeleteEventPhotoCount(count);
+    setDeleteEventTarget(target);
+  };
+
+  const handleConfirmDeleteEvent = async () => {
+    if (!deleteEventTarget || events.length <= 1) return;
+    setIsEventBusy(true);
+    try {
+      const deletedName = deleteEventTarget.name;
+      await onDeleteEvent(deleteEventTarget.id);
+      setDeleteEventTarget(null);
+      showEventToast(`Événement « ${deletedName} » supprimé`);
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const handleExportEventConfig = async () => {
+    setIsEventBusy(true);
+    setEventError(null);
+    try {
+      const cleanedName = eventDraft.name.trim() || activeEvent.name;
+      const toExport = {...eventDraft, name: cleanedName};
+      onUpdateEvent(toExport);
+      await exportEventConfig(toExport);
+      showEventToast('Fichier de réglages exporté');
+    } catch {
+      setEventError('Impossible d’exporter les réglages de cet événement.');
+    } finally {
+      setIsEventBusy(false);
+    }
+  };
+
+  const handleImportEventConfig = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsEventBusy(true);
+    setEventError(null);
+    try {
+      const imported = await importEventConfigFile(file);
+      onImportEvent(imported);
+      showEventToast(`Réglages importés : « ${imported.name} »`);
+    } catch (err) {
+      setEventError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’importer ce fichier de réglages.',
+      );
+    } finally {
+      setIsEventBusy(false);
     }
   };
 
@@ -315,7 +585,16 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
           </h1>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          {/* Active event indicator */}
+          <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold sm:px-3.5 sm:text-sm">
+            <Calendar className="h-4 w-4 shrink-0 text-emerald-600 sm:h-5 sm:w-5" />
+            <span className="text-slate-700">
+              Événement actif :{' '}
+              <strong className="text-slate-900">{activeEvent.name}</strong>
+            </span>
+          </div>
+
           {/* Active capture mode indicator */}
           <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold sm:px-3.5 sm:text-sm">
             {settings.captureMode === 'selfie' ? (
@@ -392,23 +671,34 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('gallery')}
-            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-bold transition sm:px-5 sm:text-base ${
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition sm:gap-2 sm:px-5 sm:text-base whitespace-nowrap ${
               activeTab === 'gallery'
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}>
-            <Images className="h-5 w-5" />
+            <Images className="h-4 w-4 sm:h-5 sm:w-5" />
             <span>Galerie ({photos.length})</span>
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('event')}
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition sm:gap-2 sm:px-5 sm:text-base whitespace-nowrap ${
+              activeTab === 'event'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}>
+            <Calendar className="h-4 w-4 sm:h-5 sm:w-5" />
+            <span>Événement</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('settings')}
-            className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-bold transition sm:px-5 sm:text-base ${
+            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition sm:gap-2 sm:px-5 sm:text-base whitespace-nowrap ${
               activeTab === 'settings'
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}>
-            <Settings className="h-5 w-5" />
+            <Settings className="h-4 w-4 sm:h-5 sm:w-5" />
             <span>Réglages</span>
           </button>
         </div>
@@ -444,7 +734,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
           paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))',
         }}
         className="min-h-0 flex-1 overflow-y-auto pt-4 sm:pt-6">
-        {activeTab === 'gallery' ? (
+        {activeTab === 'gallery' && (
           <div className="mx-auto max-w-6xl space-y-6">
             {/* Gallery summary + bulk actions */}
             <div className="flex flex-wrap items-center justify-between gap-4">
@@ -503,10 +793,10 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
               <div className="rounded-3xl border border-slate-200 bg-white p-12 text-center">
                 <Images className="mx-auto h-12 w-12 text-slate-300" />
                 <p className="mt-4 font-display text-xl font-bold text-slate-800">
-                  Aucune photo enregistrée pour le moment
+                  Aucune photo enregistrée pour « {activeEvent.name} »
                 </p>
                 <p className="mt-1 text-base text-slate-500">
-                  Les photos validées par les familles apparaîtront ici.
+                  Les photos validées pour cet événement apparaîtront ici.
                 </p>
               </div>
             ) : (
@@ -583,33 +873,240 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
               </div>
             )}
           </div>
-        ) : (
-          <form
-            onSubmit={handleSaveSettings}
-            className="mx-auto max-w-3xl space-y-6 pb-12">
-            {/* Bandeau photo */}
+        )}
+
+        {activeTab === 'event' && (
+          <div className="mx-auto max-w-4xl space-y-6 pb-12">
+            {/* Hidden file inputs for logos & JSON config import */}
+            <input
+              ref={leftLogoInputRef}
+              type="file"
+              accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+              className="hidden"
+              onChange={(e) => void handleLogoUpload('left', e)}
+            />
+            <input
+              ref={rightLogoInputRef}
+              type="file"
+              accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+              className="hidden"
+              onChange={(e) => void handleLogoUpload('right', e)}
+            />
+            <input
+              ref={importConfigInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => void handleImportEventConfig(e)}
+            />
+
+            {eventError && (
+              <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+                {eventError}
+              </div>
+            )}
+
+            {eventSavedNotice && (
+              <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-bold text-emerald-800">
+                <Check className="h-5 w-5 shrink-0" />
+                <span>{eventSavedNotice}</span>
+              </div>
+            )}
+
+            {/* Profils d'événements */}
             <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
-              <h2 className="font-display text-xl font-bold text-slate-900">
-                Bandeau de la photo (
-                {draft.photoOrientation === 'portrait'
-                  ? '10 × 15 cm'
-                  : '15 × 10 cm'}
-                )
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-slate-900">
+                    Profils d’événements
+                  </h2>
+                  <p className="text-sm text-slate-500">
+                    Chaque événement conserve ses propres réglages, ses logos et
+                    sa galerie de photos.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewEventName('');
+                      setShowCreateModal(true);
+                    }}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[#FF5A36] px-4 py-2 text-sm font-bold text-white transition hover:bg-[#F34F2B] active:scale-95">
+                    <Plus className="h-4 w-4" />
+                    <span>Nouvel événement</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDuplicateActive()}
+                    disabled={isEventBusy}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-slate-100 px-4 py-2 text-sm font-bold text-slate-800 transition hover:bg-slate-200 active:scale-95 disabled:opacity-50">
+                    <Copy className="h-4 w-4" />
+                    <span>Dupliquer</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {events.map((evt) => {
+                  const isActive = evt.id === activeEvent.id;
+                  return (
+                    <div
+                      key={evt.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 transition ${
+                        isActive
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-slate-50 text-slate-800'
+                      }`}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectEvent(evt.id)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left">
+                        <span
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border ${
+                            isActive
+                              ? 'border-emerald-400 bg-emerald-500 text-white'
+                              : 'border-slate-300 bg-white'
+                          }`}>
+                          {isActive && <Check className="h-4 w-4" />}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate font-display text-base font-bold">
+                            {evt.name}
+                          </div>
+                          <div
+                            className={`truncate text-xs ${
+                              isActive ? 'text-slate-300' : 'text-slate-500'
+                            }`}>
+                            {evt.homeTitle || 'Sans titre'} ·{' '}
+                            {evt.bannerDate || 'Sans date'}
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2">
+                        {!isActive && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectEvent(evt.id)}
+                            className="min-h-[40px] rounded-xl bg-white px-3 py-1.5 text-xs font-bold text-slate-800 shadow-sm ring-1 ring-slate-200 hover:bg-slate-100">
+                            Activer
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={events.length <= 1 || isEventBusy}
+                          onClick={() => void openDeleteEventModal(evt)}
+                          title={
+                            events.length <= 1
+                              ? 'Impossible de supprimer le dernier événement'
+                              : `Supprimer ${evt.name}`
+                          }
+                          aria-label={`Supprimer l’événement ${evt.name}`}
+                          className={`inline-flex h-10 w-10 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-35 ${
+                            isActive
+                              ? 'bg-white/10 text-red-300 hover:bg-white/20'
+                              : 'bg-red-50 text-red-600 hover:bg-red-100'
+                          }`}>
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Paramètres de l'événement actif */}
+            <form
+              onSubmit={handleSaveEvent}
+              className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  Réglages de l’événement : {activeEvent.name}
+                </h2>
+                <button
+                  type="submit"
+                  className="inline-flex min-h-[46px] items-center gap-2 rounded-2xl bg-[#10B981] px-5 py-2 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#059669] active:scale-95">
+                  <Check className="h-4 w-4" />
+                  <span>Enregistrer l’événement</span>
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="eventName"
+                  className="block text-sm font-semibold text-slate-700">
+                  Nom de l’événement
+                </label>
+                <input
+                  id="eventName"
+                  type="text"
+                  value={eventDraft.name}
+                  onChange={(e) =>
+                    setEventDraft({...eventDraft, name: e.target.value})
+                  }
+                  placeholder="Ex. Marché de Noël 2027"
+                  className="mt-2 w-full min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="homeTitle"
+                    className="block text-sm font-semibold text-slate-700">
+                    Titre sur l’écran d’accueil
+                  </label>
+                  <input
+                    id="homeTitle"
+                    type="text"
+                    value={eventDraft.homeTitle}
+                    onChange={(e) =>
+                      setEventDraft({...eventDraft, homeTitle: e.target.value})
+                    }
+                    placeholder="Ex. Photobooth de la kermesse"
+                    className="mt-2 w-full min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="homeSubtitle"
+                    className="block text-sm font-semibold text-slate-700">
+                    Sous-titre de l’accueil
+                  </label>
+                  <input
+                    id="homeSubtitle"
+                    type="text"
+                    value={eventDraft.homeSubtitle}
+                    onChange={(e) =>
+                      setEventDraft({
+                        ...eventDraft,
+                        homeSubtitle: e.target.value,
+                      })
+                    }
+                    placeholder="Ex. École Saint-Pierre · Chemillé-en-Anjou"
+                    className="mt-2 w-full min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              </div>
 
               <div>
                 <label
                   htmlFor="bannerText"
                   className="block text-sm font-semibold text-slate-700">
-                  Texte du bandeau
+                  Texte du bandeau de la photo
                 </label>
                 <input
                   id="bannerText"
                   type="text"
-                  value={draft.bannerText}
+                  value={eventDraft.bannerText}
                   onChange={(e) =>
-                    setDraft({...draft, bannerText: e.target.value})
+                    setEventDraft({...eventDraft, bannerText: e.target.value})
                   }
+                  placeholder="Ex. Kermesse – École Saint-Pierre – Chemillé-en-Anjou"
                   className="mt-2 w-full min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
                 />
               </div>
@@ -618,15 +1115,15 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                 <label
                   htmlFor="bannerDate"
                   className="block text-sm font-semibold text-slate-700">
-                  Date affichée sous le texte
+                  Date affichée sous le texte du bandeau
                 </label>
                 <div className="mt-2 flex flex-col gap-2 sm:flex-row">
                   <input
                     id="bannerDate"
                     type="text"
-                    value={draft.bannerDate}
+                    value={eventDraft.bannerDate}
                     onChange={(e) =>
-                      setDraft({...draft, bannerDate: e.target.value})
+                      setEventDraft({...eventDraft, bannerDate: e.target.value})
                     }
                     placeholder="Ex. 20 juin 2027"
                     className="flex-1 min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
@@ -634,8 +1131,8 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      setDraft({
-                        ...draft,
+                      setEventDraft({
+                        ...eventDraft,
                         bannerDate: formatFrenchDate(new Date()),
                       })
                     }
@@ -651,16 +1148,17 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                     Afficher les logos dans le bandeau
                   </div>
                   <div className="text-sm text-slate-500">
-                    Logo École Saint-Pierre à gauche et « Graines d’Artistes » à
-                    droite
+                    Logo de gauche et logo de droite autour du texte centré
                   </div>
                 </div>
                 <div className="inline-flex rounded-2xl bg-slate-100 p-1">
                   <button
                     type="button"
-                    onClick={() => setDraft({...draft, showBannerLogos: true})}
+                    onClick={() =>
+                      setEventDraft({...eventDraft, showBannerLogos: true})
+                    }
                     className={`inline-flex min-h-[44px] items-center justify-center rounded-xl px-5 py-2 text-sm font-bold transition ${
-                      draft.showBannerLogos !== false
+                      eventDraft.showBannerLogos !== false
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}>
@@ -668,9 +1166,11 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setDraft({...draft, showBannerLogos: false})}
+                    onClick={() =>
+                      setEventDraft({...eventDraft, showBannerLogos: false})
+                    }
                     className={`inline-flex min-h-[44px] items-center justify-center rounded-xl px-5 py-2 text-sm font-bold transition ${
-                      draft.showBannerLogos === false
+                      eventDraft.showBannerLogos === false
                         ? 'bg-white text-slate-900 shadow-sm'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}>
@@ -678,13 +1178,213 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Logos gauche et droite */}
+              <div className="grid gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
+                {/* Logo de gauche */}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <div>
+                    <div className="text-base font-bold text-slate-900">
+                      Logo de gauche
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Affiché au-dessus du titre sur l’accueil et à gauche du
+                      bandeau (PNG ou JPEG, max 800 px)
+                    </div>
+                  </div>
+
+                  <div className="flex h-28 items-center justify-center rounded-2xl border border-slate-200 bg-white p-3">
+                    {logoUrls.leftUrl ? (
+                      <img
+                        src={logoUrls.leftUrl}
+                        alt="Aperçu du logo de gauche"
+                        className="max-h-full max-w-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-sm font-medium text-slate-400">
+                        Aucun logo
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isEventBusy}
+                      onClick={() => leftLogoInputRef.current?.click()}
+                      className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                      <ImagePlus className="h-4 w-4 shrink-0" />
+                      <span>Changer le logo</span>
+                    </button>
+                    {eventDraft.leftLogoMode !== 'none' && (
+                      <button
+                        type="button"
+                        disabled={isEventBusy}
+                        onClick={() => void handleRemoveLogo('left')}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-600 hover:bg-red-50 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                        <Trash2 className="h-4 w-4 shrink-0" />
+                        <span>Retirer le logo</span>
+                      </button>
+                    )}
+                    {eventDraft.leftLogoMode !== 'default' && (
+                      <button
+                        type="button"
+                        disabled={isEventBusy}
+                        onClick={() => void handleRestoreDefaultLogo('left')}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-white px-3 py-2 text-xs font-bold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                        <span>Par défaut</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Logo de droite */}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                  <div>
+                    <div className="text-base font-bold text-slate-900">
+                      Logo de droite
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Affiché en grand sur l’accueil et à droite du bandeau (PNG
+                      ou JPEG, max 800 px)
+                    </div>
+                  </div>
+
+                  <div className="flex h-28 items-center justify-center rounded-2xl border border-slate-200 bg-white p-3">
+                    {logoUrls.rightUrl ? (
+                      <img
+                        src={logoUrls.rightUrl}
+                        alt="Aperçu du logo de droite"
+                        className="max-h-full max-w-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-sm font-medium text-slate-400">
+                        Aucun logo
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isEventBusy}
+                      onClick={() => rightLogoInputRef.current?.click()}
+                      className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                      <ImagePlus className="h-4 w-4 shrink-0" />
+                      <span>Changer le logo</span>
+                    </button>
+                    {eventDraft.rightLogoMode !== 'none' && (
+                      <button
+                        type="button"
+                        disabled={isEventBusy}
+                        onClick={() => void handleRemoveLogo('right')}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-600 hover:bg-red-50 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                        <Trash2 className="h-4 w-4 shrink-0" />
+                        <span>Retirer le logo</span>
+                      </button>
+                    )}
+                    {eventDraft.rightLogoMode !== 'default' && (
+                      <button
+                        type="button"
+                        disabled={isEventBusy}
+                        onClick={() => void handleRestoreDefaultLogo('right')}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-white px-3 py-2 text-xs font-bold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 active:scale-95 disabled:opacity-50 whitespace-nowrap">
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                        <span>Par défaut</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end border-t border-slate-100 pt-4">
+                <button
+                  type="submit"
+                  className="inline-flex min-h-[50px] items-center gap-2 rounded-2xl bg-[#10B981] px-7 py-2.5 text-base font-extrabold text-white shadow-sm transition hover:bg-[#059669] active:scale-95">
+                  <Check className="h-5 w-5" />
+                  <span>Enregistrer l’événement</span>
+                </button>
+              </div>
+            </form>
+
+            {/* Aperçu en direct d'une photo d'exemple */}
+            <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  Aperçu en direct de la photo finale
+                </h2>
+                <p className="text-sm text-slate-500">
+                  Vérifiez la mise en page du bandeau et des logos au format{' '}
+                  {settings.photoOrientation === 'portrait'
+                    ? 'portrait (10 × 15 cm)'
+                    : 'paysage (15 × 10 cm)'}
+                  .
+                </p>
+              </div>
+
+              <div className="flex justify-center rounded-2xl bg-slate-100 p-4">
+                <canvas
+                  ref={previewCanvasRef}
+                  className={`max-h-[380px] max-w-full rounded-xl bg-white object-contain shadow-md ring-1 ring-slate-900/10 ${
+                    settings.photoOrientation === 'portrait'
+                      ? 'aspect-[2/3]'
+                      : 'aspect-[3/2]'
+                  }`}
+                />
+              </div>
             </section>
 
+            {/* Sauvegarde / Export / Import des réglages */}
+            <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  Sauvegarde et transfert des réglages
+                </h2>
+                <p className="text-sm text-slate-500">
+                  Exportez la configuration et les logos de l’événement actif
+                  (sans les photos) pour préparer un événement à l’avance ou le
+                  transférer vers une autre tablette.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  disabled={isEventBusy}
+                  onClick={() => void handleExportEventConfig()}
+                  className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-sky-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-sky-700 active:scale-95 disabled:opacity-50 sm:text-base">
+                  <Download className="h-5 w-5 shrink-0" />
+                  <span>Exporter les réglages de l’événement</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isEventBusy}
+                  onClick={() => importConfigInputRef.current?.click()}
+                  className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-bold text-slate-800 transition hover:bg-slate-50 active:scale-95 disabled:opacity-50 sm:text-base">
+                  <Upload className="h-5 w-5 shrink-0" />
+                  <span>Importer des réglages</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'settings' && (
+          <form
+            onSubmit={handleSaveSettings}
+            className="mx-auto max-w-3xl space-y-6 pb-12">
             {/* Caméra & déclenchement */}
             <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-6">
-              <h2 className="font-display text-xl font-bold text-slate-900">
-                Caméra et compte à rebours
-              </h2>
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  Caméra et compte à rebours
+                </h2>
+                <p className="text-sm text-slate-500">
+                  Réglages généraux communs à tous les événements.
+                </p>
+              </div>
 
               {/* Mode de prise de vue */}
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-5">
@@ -1174,6 +1874,86 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
         )}
       </div>
 
+      {/* Create new event modal */}
+      {showCreateModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-6 backdrop-blur-sm"
+          onClick={() => setShowCreateModal(false)}>
+          <form
+            onSubmit={handleConfirmCreateEvent}
+            className="w-full max-w-md rounded-3xl bg-white p-7 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-display text-2xl font-bold text-slate-900">
+              Nouvel événement
+            </h3>
+            <p className="mt-1.5 text-sm text-slate-600">
+              Donnez un nom à cet événement pour le distinguer dans la liste.
+            </p>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={newEventName}
+              onChange={(e) => setNewEventName(e.target.value)}
+              placeholder="Ex. Marché de Noël 2027"
+              className="mt-4 w-full min-h-[48px] rounded-2xl border border-slate-300 px-4 py-2.5 text-base text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+            <div className="mt-6 flex gap-3">
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="flex-1 min-h-[48px] rounded-2xl bg-slate-100 font-bold text-slate-700 hover:bg-slate-200">
+                Annuler
+              </button>
+              <button
+                type="submit"
+                disabled={!newEventName.trim()}
+                className="flex-1 min-h-[48px] rounded-2xl bg-[#FF5A36] font-bold text-white hover:bg-[#F34F2B] disabled:opacity-50">
+                Créer
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete event confirmation */}
+      {deleteEventTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-6 backdrop-blur-sm"
+          onClick={() => !isEventBusy && setDeleteEventTarget(null)}>
+          <div
+            className="w-full max-w-md rounded-3xl bg-white p-7 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-display text-2xl font-bold text-slate-900">
+              Supprimer « {deleteEventTarget.name} » ?
+            </h3>
+            <p className="mt-2 text-base text-slate-600">
+              {deleteEventPhotoCount > 0
+                ? `Cet événement contient ${deleteEventPhotoCount} ${
+                    deleteEventPhotoCount > 1 ? 'photos' : 'photo'
+                  }. L’événement, ses réglages, ses logos et toutes ses photos seront définitivement supprimés.`
+                : 'Cet événement, ses réglages et ses logos seront définitivement supprimés.'}
+            </p>
+            <div className="mt-6 flex gap-3">
+              <button
+                type="button"
+                disabled={isEventBusy}
+                onClick={() => setDeleteEventTarget(null)}
+                className="flex-1 min-h-[48px] rounded-2xl bg-slate-100 font-bold text-slate-700 hover:bg-slate-200">
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={isEventBusy}
+                onClick={() => void handleConfirmDeleteEvent()}
+                className="flex-1 min-h-[48px] rounded-2xl bg-red-600 font-bold text-white hover:bg-red-700">
+                Supprimer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Reprint format chooser */}
       {reprintTarget && (
         <div
@@ -1253,7 +2033,7 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
         </div>
       )}
 
-      {/* Clear all double confirmation */}
+      {/* Clear all double confirmation (scoped to active event) */}
       {clearStep > 0 && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-6 backdrop-blur-sm"
@@ -1268,8 +2048,9 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                 </h3>
                 <p className="mt-2 text-base text-slate-600">
                   Vous êtes sur le point de supprimer les{' '}
-                  <strong>{photos.length}</strong> photos stockées sur cette
-                  tablette. Pensez à exporter le fichier ZIP avant !
+                  <strong>{photos.length}</strong> photos de l’événement{' '}
+                  <strong>« {activeEvent.name} »</strong>. Pensez à exporter le
+                  fichier ZIP avant !
                 </p>
                 <div className="mt-6 flex gap-3">
                   <button
@@ -1292,8 +2073,9 @@ export const AdminScreen: React.FC<AdminScreenProps> = ({
                   Confirmation définitive
                 </h3>
                 <p className="mt-2 text-base text-slate-700">
-                  Cette action est irréversible. Toutes les photos seront
-                  perdues définitivement.
+                  Cette action est irréversible. Toutes les photos de{' '}
+                  <strong>« {activeEvent.name} »</strong> seront perdues
+                  définitivement.
                 </p>
                 <div className="mt-6 flex gap-3">
                   <button

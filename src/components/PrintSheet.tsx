@@ -20,7 +20,7 @@ export const PrintSheet: React.FC<PrintSheetProps> = ({
       {orientation === 'portrait' && (
         <style>{`@page { size: 10cm 15cm; margin: 0; }`}</style>
       )}
-      <img src={imageUrl} alt="Photo imprimée de la kermesse" />
+      <img src={imageUrl} alt="Photo imprimée" />
     </div>
   );
 };

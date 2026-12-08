@@ -8,15 +8,18 @@ import {
 import {AnimatePresence, motion} from 'motion/react';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {composePhotoBlob} from '../lib/canvas';
+import {ResolvedEventLogos} from '../lib/logos';
 import {
   playCountdownBeep,
   playShutterSound,
   unlockAudio,
 } from '../lib/sound';
-import {PhotoboothSettings} from '../types';
+import {EventProfile, PhotoboothSettings} from '../types';
 
 interface CameraScreenProps {
   settings: PhotoboothSettings;
+  event: EventProfile;
+  logoUrls: ResolvedEventLogos;
   onBack: () => void;
   onCaptured: (blob: Blob) => void;
   onBusyChange?: (busy: boolean) => void;
@@ -26,6 +29,8 @@ type CameraErrorKind = 'permission' | 'not_found' | 'in_use' | 'unsupported' | n
 
 export const CameraScreen: React.FC<CameraScreenProps> = ({
   settings,
+  event,
+  logoUrls,
   onBack,
   onCaptured,
   onBusyChange,
@@ -291,7 +296,7 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
             mirroredPreview: isSelfie,
           }
         : null;
-      composePhotoBlob(video, settings, cropRects)
+      composePhotoBlob(video, settings, event, logoUrls, cropRects)
         .then((blob) => {
           window.setTimeout(() => {
             stopStream();
@@ -304,7 +309,7 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
     } else {
       setIsCapturing(false);
     }
-  }, [isSelfie, onCaptured, settings, stopStream]);
+  }, [event, isSelfie, logoUrls, onCaptured, settings, stopStream]);
 
   const handleStartCountdown = () => {
     if (!isReady || countdown !== null || isCapturing) return;

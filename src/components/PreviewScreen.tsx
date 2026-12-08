@@ -11,10 +11,12 @@ import {
 } from 'lucide-react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {composeMiniatures4Blob} from '../lib/canvas';
+import {sanitizeFilenamePart} from '../lib/events';
 import {PendingPhoto, PrintFormat} from '../types';
 
 interface PreviewScreenProps {
   photo: PendingPhoto;
+  eventName: string;
   defaultFormat: PrintFormat;
   onRetry: () => void;
   onPrint: (format: PrintFormat, url: string) => void;
@@ -25,6 +27,7 @@ interface PreviewScreenProps {
 
 export const PreviewScreen: React.FC<PreviewScreenProps> = ({
   photo,
+  eventName,
   defaultFormat,
   onRetry,
   onPrint,
@@ -104,10 +107,11 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
 
   const displayedUrl = activeSheetReady ? miniaturesSheet.url : photo.url;
   const activeBlob = activeSheetReady ? miniaturesSheet.blob : photo.blob;
+  const filePrefix = sanitizeFilenamePart(eventName);
   const shareFileName =
     selectedFormat === 'miniatures4'
-      ? 'Photo-kermesse-4-miniatures.jpg'
-      : 'Photo-kermesse.jpg';
+      ? `Photo-${filePrefix}-4-miniatures.jpg`
+      : `Photo-${filePrefix}.jpg`;
 
   const canSharePhoto = useMemo(() => {
     if (
@@ -306,8 +310,8 @@ export const PreviewScreen: React.FC<PreviewScreenProps> = ({
               src={displayedUrl}
               alt={
                 selectedFormat === 'miniatures4'
-                  ? 'Planche 4 miniatures de la kermesse'
-                  : 'Votre photo de la kermesse'
+                  ? `Planche 4 miniatures – ${eventName}`
+                  : `Votre photo – ${eventName}`
               }
               className={`max-h-full max-w-full rounded-2xl bg-white object-contain shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-slate-900/10 transition-opacity ${
                 isGeneratingSheet && selectedFormat === 'miniatures4'
